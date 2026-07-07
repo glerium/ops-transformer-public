@@ -41,4 +41,5 @@ from .qkv_rms_norm_rope_cache_with_k_scale import (
     qkv_rms_norm_rope_cache_with_k_scale_
 )
 from .elastic_buffer import ElasticBuffer, EPHandle
+from .urma_p2p_benchmark import npu_urma_p2p_benchmark
 from .grouped_matmul_activation_quant import grouped_matmul_activation_quant
