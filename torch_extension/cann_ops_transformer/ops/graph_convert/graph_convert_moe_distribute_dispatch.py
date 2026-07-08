@@ -22,6 +22,8 @@ try:
     from torchair.ge._ge_graph import get_default_ge_graph, next_unique_name
     from torchair.ge._ge_graph import auto_convert_to_tensor
     from torchair.ge._ge_graph import Tensor, TensorSpec, DataType, TensorType
+    from torchair.ge._ge_graph import torch_dtype_value_to_ge_proto_type, torch_dtype_value_to_ge_type
+    from torchair.ge._ge_graph import _ge_dtype_to_ge_proto_dtype as ge_dtype_to_ge_proto_dtype
     from torchair.ge._ge_graph import compat_as_bytes, compat_as_bytes_list
     from torchair.ge._ge_graph import trans_to_list_list_int, trans_to_list_list_float
     from torchair.ge._ge_graph import get_invalid_desc
@@ -45,14 +47,16 @@ if _TORCHAIR_AVAILABLE:
                                 const_expert_num: int = 0, y_dtype: int = 28, dependencies=[], node_name=None):
         """REG_OP(MoeDistributeDispatchV3)\n
         .INPUT(context, TensorType({DT_INT32}))\n
-        .INPUT(x, TensorType({DT_BF16, DT_FLOAT16}))\n
+        .INPUT(x, TensorType({DT_BF16, DT_FLOAT16, DT_FLOAT8_E5M2, DT_FLOAT8_E4M3FN, DT_HIFLOAT8,
+            DT_FLOAT4_E2M1, DT_FLOAT4_E1M2}))\n
         .INPUT(expert_ids, TensorType({DT_INT32}))\n
-        .OPTIONAL_INPUT(scales, TensorType({DT_FLOAT}))\n
+        .OPTIONAL_INPUT(scales, TensorType({DT_FLOAT, DT_FLOAT8_E8M0}))\n
         .OPTIONAL_INPUT(x_active_mask, TensorType({DT_BOOL}))\n
         .OPTIONAL_INPUT(expert_scales, TensorType({DT_FLOAT}))\n
         .OPTIONAL_INPUT(elastic_info, TensorType({DT_INT32}))\n
         .OPTIONAL_INPUT(performance_info, TensorType({DT_INT64}))\n
-        .OUTPUT(expand_x, TensorType({DT_BF16, DT_INT8, DT_FLOAT16, DT_FLOAT8_E5M2, DT_FLOAT8_E4M3FN, DT_HIFLOAT8}))\n
+        .OUTPUT(expand_x, TensorType({DT_BF16, DT_INT8, DT_FLOAT16, DT_FLOAT8_E5M2, DT_FLOAT8_E4M3FN,
+            DT_HIFLOAT8, DT_FLOAT4_E2M1, DT_FLOAT4_E1M2}))\n
         .OUTPUT(dynamic_scales, TensorType({DT_FLOAT, DT_FLOAT8_E8M0}))\n
         .OUTPUT(assist_info_for_combine, TensorType({DT_INT32}))\n
         .OUTPUT(expert_token_nums, TensorType({DT_INT64}))\n
@@ -129,9 +133,10 @@ if _TORCHAIR_AVAILABLE:
             dependencies=dependencies,
             ir=IrDef("MoeDistributeDispatchV3") \
             .input("context", "DT_INT32") \
-            .input("x", "DT_BF16, DT_FLOAT16") \
+            .input("x", "DT_BF16, DT_FLOAT16, DT_FLOAT8_E5M2, DT_FLOAT8_E4M3FN, DT_HIFLOAT8, "
+                        "DT_FLOAT4_E2M1, DT_FLOAT4_E1M2") \
             .input("expert_ids", "DT_INT32") \
-            .optional_input("scales", "DT_FLOAT") \
+            .optional_input("scales", "DT_FLOAT, DT_FLOAT8_E8M0") \
             .optional_input("x_active_mask", "DT_BOOL") \
             .optional_input("expert_scales", "DT_FLOAT") \
             .optional_input("elastic_info", "DT_INT32") \
@@ -153,7 +158,8 @@ if _TORCHAIR_AVAILABLE:
             .attr("copy_expert_num", attr.Int(0)) \
             .attr("const_expert_num", attr.Int(0)) \
             .attr("y_dtype", attr.Int(28)) \
-            .output("expand_x", "DT_BF16, DT_INT8, DT_FLOAT16, DT_FLOAT8_E5M2, DT_FLOAT8_E4M3FN, DT_HIFLOAT8") \
+            .output("expand_x", "DT_BF16, DT_INT8, DT_FLOAT16, DT_FLOAT8_E5M2, DT_FLOAT8_E4M3FN, "
+                                "DT_HIFLOAT8, DT_FLOAT4_E2M1, DT_FLOAT4_E1M2") \
             .output("dynamic_scales", "DT_FLOAT, DT_FLOAT8_E8M0") \
             .output("assist_info_for_combine", "DT_INT32") \
             .output("expert_token_nums", "DT_INT64") \
@@ -189,35 +195,81 @@ if _TORCHAIR_AVAILABLE:
         zero_expert_num: int = 0,
         copy_expert_num: int = 0,
         const_expert_num: int = 0,
+        y_dtype: Optional[int] = None,
+        x_dtype: Optional[int] = None,
+        x_smooth_scales_dtype: Optional[int] = None,
         meta_outputs: TensorSpec = None):
         from torchair.ge._ge_graph import DataType
+
+        if x_dtype is not None:
+            if x_dtype == 296 or x_dtype == 297:
+                const_x = ge.Const([1] * (x.rank - 1) + [2])
+                shape_x = ge.Shape(x)
+                shape_x = ge.Mul(shape_x, const_x)
+                x = ge.Bitcast(x, type=torch_dtype_value_to_ge_type(x_dtype))
+                x = ge.Reshape(x, shape_x)
+            else:
+                x = ge.Bitcast(x, type=torch_dtype_value_to_ge_type(x_dtype))
+            x.desc.dtype = torch_dtype_value_to_ge_proto_type(x_dtype)
+
+        if x_smooth_scales_dtype is not None and scales is not None:
+            scales = ge.Bitcast(scales, type=torch_dtype_value_to_ge_type(x_smooth_scales_dtype))
+            scales.desc.dtype = torch_dtype_value_to_ge_proto_type(x_smooth_scales_dtype)
 
         expand_x_dtype = DataType.DT_INT8
         if quant_mode == 0:
             expand_x_dtype = x.dtype
+        if y_dtype is not None:
+            expand_x_dtype = torch_dtype_value_to_ge_type(y_dtype)
 
-        return MoeDistributeDispatch(context=context,
-                                        x=x,
-                                        expert_ids=expert_ids,
-                                        scales=scales,
-                                        x_active_mask=x_active_mask,
-                                        expert_scales=expert_scales,
-                                        elastic_info=elastic_info,
-                                        performance_info=performance_info,
-                                        ep_world_size=ep_world_size,
-                                        ep_rank_id=ep_rank_id,
-                                        moe_expert_num=moe_expert_num,
-                                        ccl_buffer_size=ccl_buffer_size,
-                                        tp_world_size=tp_world_size,
-                                        tp_rank_id=tp_rank_id,
-                                        expert_shard_type=expert_shard_type,
-                                        shared_expert_num=shared_expert_num,
-                                        shared_expert_rank_num=shared_expert_rank_num,
-                                        quant_mode=quant_mode,
-                                        global_bs=global_bs,
-                                        expert_token_nums_type=expert_token_nums_type,
-                                        comm_alg=comm_alg,
-                                        zero_expert_num=zero_expert_num,
-                                        copy_expert_num=copy_expert_num,
-                                        const_expert_num=const_expert_num)
+        (
+            expand_x, dynamic_scales, expand_idx, expert_token_nums,
+            ep_recv_count, tp_recv_count, expand_scales
+        ) = MoeDistributeDispatch(context=context,
+                                    x=x,
+                                    expert_ids=expert_ids,
+                                    scales=scales,
+                                    x_active_mask=x_active_mask,
+                                    expert_scales=expert_scales,
+                                    elastic_info=elastic_info,
+                                    performance_info=performance_info,
+                                    ep_world_size=ep_world_size,
+                                    ep_rank_id=ep_rank_id,
+                                    moe_expert_num=moe_expert_num,
+                                    ccl_buffer_size=ccl_buffer_size,
+                                    tp_world_size=tp_world_size,
+                                    tp_rank_id=tp_rank_id,
+                                    expert_shard_type=expert_shard_type,
+                                    shared_expert_num=shared_expert_num,
+                                    shared_expert_rank_num=shared_expert_rank_num,
+                                    quant_mode=quant_mode,
+                                    global_bs=global_bs,
+                                    expert_token_nums_type=expert_token_nums_type,
+                                    comm_alg=comm_alg,
+                                    zero_expert_num=zero_expert_num,
+                                    copy_expert_num=copy_expert_num,
+                                    const_expert_num=const_expert_num,
+                                    y_dtype=expand_x_dtype)
 
+        if y_dtype == 296 or y_dtype == 297:
+            div_x2 = ge.Cast(ge.Const([1] + [2]), dst_type=DataType.DT_INT32)
+            y_shape_int4 = ge.Shape(expand_x)
+            y_shape_uint8 = ge.Div(y_shape_int4, div_x2)
+            y_shape_int4_2bit = ge.ConcatV2([y_shape_uint8, ge.Cast(ge.Const([2]), dst_type=DataType.DT_INT32)],
+                                            concat_dim=0, N=2)
+            expand_x = ge.Bitcast(ge.Reshape(expand_x, y_shape_int4_2bit), type=DataType.DT_UINT8)
+            expand_x = ge.Reshape(expand_x, y_shape_uint8)
+        else:
+            expand_x.desc.dtype = ge_dtype_to_ge_proto_dtype(expand_x_dtype)
+
+        if quant_mode == 0 and x.dtype not in (DataType.DT_FLOAT16, DataType.DT_BF16) and scales is not None:
+            dynamic_scales.desc.dtype = scales.desc.dtype
+        elif quant_mode == 4 or quant_mode == 5:
+            dynamic_scales_dtype = DataType.DT_FLOAT8_E8M0
+            dynamic_scales.desc.dtype = ge_dtype_to_ge_proto_dtype(dynamic_scales_dtype)
+        else:
+            dynamic_scales_dtype = DataType.DT_FLOAT
+            dynamic_scales.desc.dtype = ge_dtype_to_ge_proto_dtype(dynamic_scales_dtype)
+
+        return (expand_x, dynamic_scales, expand_idx, expert_token_nums,
+                ep_recv_count, tp_recv_count, expand_scales)
