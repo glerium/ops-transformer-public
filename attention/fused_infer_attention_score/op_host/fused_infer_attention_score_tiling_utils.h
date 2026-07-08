@@ -16,8 +16,6 @@
 #ifndef FUSED_INFER_ATTENTION_SCORE_TILING_UTILS_H
 #define FUSED_INFER_ATTENTION_SCORE_TILING_UTILS_H
 
-#include "fused_infer_attention_score_tiling_constants.h"
-
 namespace optiling {
 template <typename T>
 inline auto CeilDivision(T num1, T num2) -> T
@@ -141,19 +139,6 @@ inline std::string ToString(const std::vector<const gert::Shape *> &v)
         oss << ToString(ToVector(*v[v.size() - 1]));
     }
     oss << "]";
-    return oss.str();
-}
-
-inline std::string ToStringRaw(const gert::Shape &shape)
-{
-    std::ostringstream oss;
-    auto v = ToVector(shape);
-    if (v.size() > 0) {
-        for (size_t i = 0; i < v.size() - 1; ++i) {
-            oss << v[i] << ", ";
-        }
-        oss << v[v.size() - 1];
-    }
     return oss.str();
 }
 
