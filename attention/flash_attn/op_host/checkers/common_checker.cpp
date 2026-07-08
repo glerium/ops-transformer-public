@@ -420,6 +420,23 @@ ge::graphStatus CommonChecker::CheckShapeConsistency(const FaTilingInfo &faInfo)
     return ge::GRAPH_SUCCESS;
 }
 
+ge::graphStatus CommonChecker::CheckNonPAKvContiguous(const FaTilingInfo &faInfo) const
+{
+    if (faInfo.pageAttentionFlag || faInfo.isTensorV1) {
+        return ge::GRAPH_SUCCESS;
+    }
+    const int32_t dimIndex = 0;
+    const gert::Shape &keyShape = faInfo.opParamInfo.key.shape->GetStorageShape();
+    const gert::Shape &valueShape = faInfo.opParamInfo.value.shape->GetStorageShape();
+    OP_CHECK_IF((CheckTensorContiguous(keyShape.GetDimNum(), keyShape, faInfo.keyStrides, dimIndex) !=
+                    ge::GRAPH_SUCCESS) ||
+                    (CheckTensorContiguous(valueShape.GetDimNum(), valueShape, faInfo.valueStrides, dimIndex) !=
+                        ge::GRAPH_SUCCESS),
+                OP_LOGE(faInfo.opName, "In non-PA scenarios, key/value tensors must be contiguous."),
+                return ge::GRAPH_FAILED);
+    return ge::GRAPH_SUCCESS;
+}
+
 // ============================================================================
 // MultiPara — combined
 // ============================================================================
@@ -447,8 +464,12 @@ ge::graphStatus CommonChecker::CheckMultiPara(const FaTilingInfo &faInfo)
     if (CheckAttnOutShape(faInfo) != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
     }
+    if (CheckNonPAKvContiguous(faInfo) != ge::GRAPH_SUCCESS) {
+        return ge::GRAPH_FAILED;
+    }
     return ge::GRAPH_SUCCESS;
 }
+
 
 } // namespace flash_attn
 } // namespace optiling
