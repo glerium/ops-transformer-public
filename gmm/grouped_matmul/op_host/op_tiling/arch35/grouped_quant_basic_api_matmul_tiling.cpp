@@ -17,6 +17,9 @@ using namespace Ops::Transformer::OpTiling;
 using namespace GroupedMatmul;
 using namespace optiling::GmmConstant;
 using GMMQuantBasicApiTilingData = GroupedMatmulTilingData::GMMQuantBasicApiTilingData;
+namespace {
+constexpr size_t TUNING_CONFIG_TOKEN_PER_EXPECT_INDEX = 0;
+}
 namespace optiling {
 GroupedQmmBasicApiTiling::GroupedQmmBasicApiTiling(gert::TilingContext *context)
     : GroupedQmmTiling(context)
@@ -40,12 +43,27 @@ bool GroupedQmmBasicApiTiling::IsCapable()
 void GroupedQmmBasicApiTiling::Reset()
 {
     tilingData_ = GMMQuantBasicApiTilingData();
+    tuningConfig_ = 0L;
 }
 
 ge::graphStatus GroupedQmmBasicApiTiling::GetShapeAttrsInfo()
 {
     inputParams_.Reset();
-    return GroupedQmmTiling::GetShapeAttrsInfo();
+    OP_CHECK_IF(GroupedQmmTiling::GetShapeAttrsInfo() != ge::GRAPH_SUCCESS,
+                OP_LOGE(context_->GetNodeName(), "GetShapeAttrsInfo failed"), return ge::GRAPH_FAILED);
+    auto attrs = context_->GetAttrs();
+    const auto tuningConfigPtr =
+        attrs != nullptr ? attrs->GetAttrPointer<gert::ContinuousVector>(ATTR_INDEX_TUNING_CONFIG) : nullptr;
+    tuningConfig_ =
+        (tuningConfigPtr != nullptr && tuningConfigPtr->GetSize() > TUNING_CONFIG_TOKEN_PER_EXPECT_INDEX)
+            ? (reinterpret_cast<const int64_t *>(tuningConfigPtr->GetData()))[TUNING_CONFIG_TOKEN_PER_EXPECT_INDEX]
+            : 0L;
+    OP_CHECK_IF(tuningConfig_ < 0 || static_cast<uint64_t>(tuningConfig_) > inputParams_.mSize,
+                OP_LOGE(context_->GetNodeName(), "Invalid tuningConfig_: %ld. Valid range: [0, mSize(%lu)]",
+                        tuningConfig_, inputParams_.mSize),
+                return ge::GRAPH_FAILED);
+    OP_LOGD(context_->GetNodeName(), "GMM A5 basic api tiling: tuning_config[0] is %ld.", tuningConfig_);
+    return ge::GRAPH_SUCCESS;
 }
 
 ge::graphStatus GroupedQmmBasicApiTiling::DoOpTiling()
@@ -86,7 +104,40 @@ ge::graphStatus GroupedQmmBasicApiTiling::DoLibApiTiling()
             inputParams_.kSize);
         tilingData_.mmTilingData.scaleKBL1 = tilingData_.mmTilingData.scaleKAL1;
     }
+    tilingData_.mmTilingData.l1BufferStage = CanEnableThreeL1Buffer() ? TB_SIZE : DB_SIZE;
     return ge::GRAPH_SUCCESS;
+}
+
+bool GroupedQmmBasicApiTiling::CanEnableThreeL1Buffer() const
+{
+    const bool isMxFp8 =
+        inputParams_.aDtype == ge::DT_FLOAT8_E4M3FN || inputParams_.aDtype == ge::DT_FLOAT8_E5M2;
+    if (inputParams_.bQuantMode != optiling::QuantMode::MX_PERGROUP_MODE || inputParams_.transA || !isMxFp8) {
+        return false;
+    }
+
+    const uint64_t kAL1 = tilingData_.mmTilingData.kAL1;
+    const uint64_t kBL1 = tilingData_.mmTilingData.kBL1;
+    const uint64_t scaleKL1 = tilingData_.mmTilingData.scaleKAL1;
+    if (kAL1 == 0UL || kBL1 == 0UL || scaleKL1 == 0UL) {
+        return false;
+    }
+
+    const uint64_t aL1Size = GetSizeWithDataType(
+        basicTiling_.baseM * CeilAlign(kAL1, MX_GROUP_SIZE), inputParams_.aDtype);
+    const uint64_t bL1Size = GetSizeWithDataType(
+        basicTiling_.baseN * CeilAlign(kBL1, MX_GROUP_SIZE), inputParams_.bDtype);
+    const uint64_t scaleKSize = CeilDiv(scaleKL1, MX_GROUP_SIZE) * MXFP_MULTI_BASE_SIZE;
+    const uint64_t scaleAL1Size = GetSizeWithDataType(
+        basicTiling_.baseM * scaleKSize, inputParams_.perTokenScaleDtype);
+    const uint64_t scaleBL1Size = GetSizeWithDataType(
+        basicTiling_.baseN * scaleKSize, inputParams_.scaleDtype);
+    const uint64_t biasL1Size =
+        inputParams_.hasBias ? basicTiling_.baseN * ge::GetSizeByDataType(inputParams_.biasDtype) : 0UL;
+
+    const uint64_t commonL1Size = aL1Size + bL1Size + scaleAL1Size + scaleBL1Size + biasL1Size;
+    const uint64_t halfL1Size = aicoreParams_.l1Size / NUM_HALF;
+    return commonL1Size + aL1Size <= halfL1Size && commonL1Size + bL1Size <= halfL1Size;
 }
 
 ge::graphStatus GroupedQmmBasicApiTiling::PostTiling()
