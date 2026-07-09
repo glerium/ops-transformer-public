@@ -40,58 +40,11 @@ struct CGDRInitParams {
     GM_ADDR finalState;
 };
 
-template <typename srcType, typename dstType>
-__aicore__ inline void CopyCast(
-    const GlobalTensor<srcType>& src,
-    const GlobalTensor<dstType>& dst,
-    TPipe* pipe,
-    const int64_t totalDataCount,
-    const RoundMode& roundMode)
-{
-    if ASCEND_IS_AIV {
-        int64_t blkNum = GetBlockNum();
-        int64_t blkId = GetBlockIdx();
-        int64_t dataPerCore = (totalDataCount + blkNum - 1) / blkNum;
-        int64_t startPos = dataPerCore * blkId;
-        int64_t endPos = startPos + dataPerCore;
-        if (startPos >= totalDataCount) {
-            return;
-        }
-        if (endPos > totalDataCount) {
-            endPos = totalDataCount;
-        }
-        TQue<QuePosition::VECIN, TQUE_DEPTH_TWO> inQueue;
-        TQue<QuePosition::VECOUT, TQUE_DEPTH_TWO> outQueue;
-        pipe->InitBuffer(inQueue, BUFFER_NUM_TWO, TILE_LEN * sizeof(srcType));   // use 2 buffer
-        pipe->InitBuffer(outQueue, BUFFER_NUM_TWO, TILE_LEN * sizeof(dstType));  // use 2 buffer
-        for (int64_t i = startPos; i < endPos; i += TILE_LEN) {
-            uint32_t blockLen = i + TILE_LEN > endPos ? endPos - i : TILE_LEN;
-            // copy in
-            DataCopyExtParams inParams{1, static_cast<uint32_t>(blockLen * sizeof(srcType)), 0, 0, 0};
-            DataCopyPadExtParams<srcType> inPadParams{false, 0, 0, 0};
-            auto inLocal = inQueue.AllocTensor<srcType>();
-            DataCopyPad(inLocal, src[i], inParams, inPadParams);
-            inQueue.EnQue(inLocal);
-            // cast
-            auto stateIn = inQueue.DeQue<srcType>();
-            auto stateOut = outQueue.AllocTensor<dstType>();
-            Cast(stateOut, stateIn, roundMode, blockLen);
-            outQueue.EnQue(stateOut);
-            inQueue.FreeTensor(stateIn);
-            // copy out
-            auto outLocal = outQueue.DeQue<dstType>();
-            DataCopyExtParams outParams{1, static_cast<uint32_t>(blockLen * sizeof(dstType)), 0, 0, 0};
-            DataCopyPad(dst[i], outLocal, outParams);
-            outQueue.FreeTensor(outLocal);
-        }
-        PipeBarrier<PIPE_V>();
-    }
-}
 
-
-template <typename lowType, typename highType>
+template <typename lowType, typename highType, typename stateType = lowType>
 class CGDR {
 public:
+    static constexpr bool kStateIsFp32 = std::is_same_v<stateType, float>;
     __aicore__ inline CGDR(TPipe *pipe, const ChunkGatedDeltaRuleTilingData *tilingData)
         : stageOneOp_(stage1MT_)
     {
@@ -161,8 +114,8 @@ public:
         }
 
         dataSize = tiling_->b * tiling_->nv * tiling_->dv * tiling_->dk;
-        initState_.SetGlobalBuffer(reinterpret_cast<__gm__ lowType *>(initParams.initState), dataSize);
-        finalState_.SetGlobalBuffer(reinterpret_cast<__gm__ lowType *>(initParams.finalState), dataSize);
+        initState_.SetGlobalBuffer(reinterpret_cast<__gm__ stateType *>(initParams.initState), dataSize);
+        finalState_.SetGlobalBuffer(reinterpret_cast<__gm__ stateType *>(initParams.finalState), dataSize);
 
         actualSeqLens_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(initParams.seqlens), tiling_->b);
 
@@ -188,8 +141,15 @@ public:
         qkt_.SetGlobalBuffer(reinterpret_cast<__gm__ lowType *>(user + offset));
         offset += sizeof(lowType) * tiling_->nv * tiling_->maxGroupLength * tiling_->chunkSize;
 
-        highState_.SetGlobalBuffer(reinterpret_cast<__gm__ highType *>(user + offset));
-        offset += sizeof(highType) * tiling_->b * tiling_->nv * tiling_->dv * tiling_->dk;
+        if constexpr (kStateIsFp32) {
+            highStateAddr_ = user + offset;
+            offset += sizeof(highType) * tiling_->nv * tiling_->dv * tiling_->dk;
+
+            uint64_t stateWkElemCnt = tiling_->nv * tiling_->dv * tiling_->dk;
+            stateBf16Wk_.SetGlobalBuffer(reinterpret_cast<__gm__ lowType *>(highStateAddr_), stateWkElemCnt);
+            stateDeltaWk_.SetGlobalBuffer(reinterpret_cast<__gm__ lowType *>(highStateAddr_) + stateWkElemCnt,
+                                          stateWkElemCnt);
+        }
 
         stageOneMask_.SetGlobalBuffer(reinterpret_cast<__gm__ highType *>(user + offset));
         offset += sizeof(highType) * tiling_->chunkSize * tiling_->chunkSize * tiling_->aiCoreNum * TASK_RATIO;
@@ -214,8 +174,8 @@ public:
             int32_t length = actualSeqLens_.GetValue(bid);
             seqStart = seqEnd;
             seqEnd = seqStart + (int64_t)length;
+
             for (int64_t pos = seqStart; pos < seqEnd; pos += tiling_->maxGroupLength) {
-                // set chunk group
                 cg.startPos = pos;
                 if (pos + tiling_->maxGroupLength > seqEnd) {
                     cg.length = seqEnd - pos;
@@ -223,14 +183,14 @@ public:
                     cg.length = tiling_->maxGroupLength;
                 }
                 auto curState = (pos == seqStart) ?
-                                initState_[bid * tiling_->nv * tiling_->dv * tiling_->dk] :
-                                finalState_[bid * tiling_->nv * tiling_->dv * tiling_->dk];
-                // compute this chunk group
+                    initState_[bid * tiling_->nv * tiling_->dv * tiling_->dk] :
+                    finalState_[bid * tiling_->nv * tiling_->dv * tiling_->dk];
                 RunStage1(cg);
                 SyncAll<false>();
 
                 RunStage2(cg, curState,
-                          finalState_[bid * tiling_->nv * tiling_->dv * tiling_->dk]);
+                          finalState_[bid * tiling_->nv * tiling_->dv * tiling_->dk],
+                          pos == seqStart);
                 SyncAll<false>();
 
                 RunStage3(cg);
@@ -250,14 +210,37 @@ private:
         pipe_->Reset();
     }
 
-    __aicore__ inline void RunStage2(ChunkGroup& cg, GlobalTensor<lowType> stateIn,
-                                     GlobalTensor<lowType> stateOut)
+    template <typename sType>
+    __aicore__ inline void RunStage2(ChunkGroup& cg, GlobalTensor<sType> stateIn,
+                                     GlobalTensor<sType> stateOut, bool isFirstGroup)
     {
-        Stage2 stageTwoOp;
-        StageTwoParams initStageTwoParams{
-            qPrime_, vInner_, gCum_, kCumDecay_, stateIn, stateOut, kg_,
-            out_[cg.startPos * tiling_->nv * tiling_->dv], stageWsAddr_, &stage2MT_, pipe_, &cg,
-            tiling_->nv, tiling_->nk, tiling_->dv, tiling_->dk, gFlag_};
+        Stage2<sType> stageTwoOp;
+        StageTwoParams initStageTwoParams;
+        initStageTwoParams.qPrime = qPrime_;
+        initStageTwoParams.vInner = vInner_;
+        initStageTwoParams.gCum = gCum_;
+        initStageTwoParams.kCumdecay = kCumDecay_;
+        initStageTwoParams.kg = kg_;
+        initStageTwoParams.out = out_[cg.startPos * tiling_->nv * tiling_->dv];
+        initStageTwoParams.ws = stageWsAddr_;
+        initStageTwoParams.mm1 = &stage2MT_;
+        initStageTwoParams.pipe = pipe_;
+        initStageTwoParams.cg = &cg;
+        initStageTwoParams.Nv = tiling_->nv;
+        initStageTwoParams.Nk = tiling_->nk;
+        initStageTwoParams.Dv = tiling_->dv;
+        initStageTwoParams.Dk = tiling_->dk;
+        initStageTwoParams.gOptional = gFlag_;
+        initStageTwoParams.isFirstGroup = isFirstGroup;
+        if constexpr (std::is_same_v<sType, float>) {
+            initStageTwoParams.curState = stateBf16Wk_;
+            initStageTwoParams.finalState = stateDeltaWk_;
+            initStageTwoParams.stateFp32In = stateIn;
+            initStageTwoParams.stateFp32Out = stateOut;
+        } else {
+            initStageTwoParams.curState = stateIn;
+            initStageTwoParams.finalState = stateOut;
+        }
         stageTwoOp.Init(&initStageTwoParams, tiling_->aiCoreNum);
         stageTwoOp.Process();
         pipe_->Reset();
@@ -287,9 +270,13 @@ private:
     GlobalTensor<highType> g_;
     GlobalTensor<lowType> out_;
     float scale_;
-    GlobalTensor<lowType> finalState_;
-    GlobalTensor<lowType> initState_;
+    GlobalTensor<stateType> finalState_;
+    GlobalTensor<stateType> initState_;
     GlobalTensor<int32_t> actualSeqLens_;
+
+    GlobalTensor<lowType> stateBf16Wk_;
+    GlobalTensor<lowType> stateDeltaWk_;
+    GM_ADDR highStateAddr_;
 
     GlobalTensor<highType> gCum_;      // (Nv, maxGroupLength)
     GlobalTensor<lowType> kCumDecay_;     // (Nv, maxGroupLength, Dk)
@@ -298,7 +285,6 @@ private:
     GlobalTensor<lowType> attnInter_;    // (Nv, maxGroupLength, Dv)
     GlobalTensor<lowType> kg_;           // (Nv, maxGroupLength, Dk)
     GlobalTensor<lowType> qkt_;          // (Nv, maxGroupLength, C)
-    GlobalTensor<highType> highState_;
     // mask矩阵
     GlobalTensor<highType> stageOneMask_;          // (Nv, maxGroupLength, C)
     GlobalTensor<highType> stageThreeMask_;          // (Nv, maxGroupLength, C)
